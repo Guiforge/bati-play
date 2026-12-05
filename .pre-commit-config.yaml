@@ -1,0 +1,49 @@
+default_install_hook_types: [pre-commit]
+default_stages: [pre-commit]
+
+# The hooks of Guiforge/bati that apply to a repository with Kotlin, Markdown and workflows only.
+repos:
+  - repo: builtin
+    hooks:
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-yaml
+      - id: check-added-large-files
+        args: [--maxkb=2048]
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  # Reads the workflows and dependabot.yml for unpinned actions, broad tokens and risky triggers.
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: v1.31.1
+    hooks:
+      - id: zizmor
+
+  - repo: https://github.com/rvben/rumdl-pre-commit
+    rev: v0.3.10
+    hooks:
+      - id: rumdl-check
+        args: [--fix]
+
+  - repo: local
+    hooks:
+      # The hook rewrites, CI only reports.
+      - id: ktlint
+        name: ktlint --format
+        entry: ./scripts/ktlint.sh --format
+        language: system
+        pass_filenames: false
+        files: \.kt$
+
+      # Check only: detekt rewrites nothing. A finding is fixed, never hidden by widening detekt.yml.
+      - id: detekt
+        name: detekt
+        entry: ./scripts/detekt.sh
+        language: system
+        pass_filenames: false
+        files: (\.kt|^detekt\.yml)$

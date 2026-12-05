@@ -1,0 +1,21 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.guiforge.bati'
+version = '0.1.0'
+
+android {
+  namespace "expo.modules.batiplay"
+  defaultConfig {
+    // Read by expo-module-gradle-plugin as the maven artifact version.
+    versionName '0.1.0'
+  }
+}
+
+dependencies {
+  // The Google libraries this module exists to keep out of the F-Droid tree.
+  implementation 'com.android.billingclient:billing-ktx:9.1.0'
+  implementation 'com.google.android.play:review:2.0.2'
+}

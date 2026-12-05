@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: bati-play
+
+      # The style, before the compiler: a formatting failure should not wait behind a Gradle
+      # download. Check only, never `--format`: the hook rewrites, CI reports.
+      - name: Format
+        working-directory: bati-play
+        run: ./scripts/ktlint.sh
+
+      # AGP does not accept the JDK a developer machine happens to have. 21 is what the Expo SDK
+      # builds against, and what Guiforge/bati's workflows use.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Detekt
+        working-directory: bati-play
+        run: ./scripts/detekt.sh
+
+      - name: Markdown
+        working-directory: bati-play
+        run: pipx run rumdl==0.3.10 check --output-format github .
+
+      # actionlint checks that a workflow is valid, zizmor that it is safe: every action pinned by
+      # SHA, no token wider than the job needs.
+      - name: Lint the workflows and the shell scripts
+        working-directory: bati-play
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+          shellcheck scripts/*.sh
+      - name: Audit the workflows
+        working-directory: bati-play
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pipx run zizmor==1.31.1 --format=github .
+
+      # The module only means something inside the app: compile it where the app puts it. The app
+      # at its main branch, this repository at modules/bati-play, the same path release.yml uses.
+      # Only the module's Kotlin is compiled, not the whole APK.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Guiforge/bati
+          persist-credentials: false
+          path: bati
+      - run: mv bati-play bati/modules/bati-play
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: bati/package-lock.json
+      - run: npm ci
+        working-directory: bati
+      # android/ is committed but generated: regenerate it, as the app's own Kotlin workflow does.
+      - run: npx expo prebuild -p android --clean
+        working-directory: bati
+      - name: Compile the module
+        working-directory: bati/android
+        run: |
+          set -euo pipefail
+          ./gradlew projects --console=plain | tee "$RUNNER_TEMP/projects.txt"
+          target=$(grep -oE "Project ':[^']*bati-play[^']*'" "$RUNNER_TEMP/projects.txt" | head -1 |
+            sed -E "s/Project '(.*)'/\1/" || true)
+          if [ -z "$target" ]; then
+            echo "Could not find the bati-play Gradle project: autolinking did not include it." >&2
+            exit 1
+          fi
+          echo "Compiling $target"
+          ./gradlew "$target:compileDebugKotlin" --console=plain
+
+  # The pre-commit hook reads staged changes only, and --no-verify skips it. This reads every commit.
+  # The binary and not the Docker image: the image scanned 0 commits and passed when git could not
+  # read the mounted repository (Guiforge/bati, same job).
+  secrets:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Secrets in the git history
+        run: |
+          curl -fsSL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum -c -
+          tar xzf gitleaks.tar.gz gitleaks
+          ./gitleaks git --redact --no-banner .

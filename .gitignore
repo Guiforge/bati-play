@@ -1,0 +1,6 @@
+android/build/
+.gradle/
+.kotlin/
+*.keystore
+*.jks
+.env

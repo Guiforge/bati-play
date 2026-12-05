@@ -1,0 +1,19 @@
+# Weekly and grouped, with a week's cooldown: a compromised release is usually yanked within days.
+# The Play Billing and Review libraries are the dependencies that matter here, and each bump is
+# read by the maintainer, because Guiforge/bati pins this repository by commit.
+version: 2
+updates:
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7

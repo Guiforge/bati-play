@@ -1,0 +1,13 @@
+# ktlint reads this file, and only this file, to know what the Kotlin here looks like.
+#
+# Two-space indent, like every Expo module and like Guiforge/bati, where this module is built.
+root = true
+
+[*.kt]
+indent_style = space
+indent_size = 2
+max_line_length = 120
+
+# An Expo module declares its whole surface inside one `ModuleDefinition { }` block, so a KDoc on
+# one of its functions attaches to no declaration, which ktlint's rule forbids.
+ktlint_standard_kdoc = disabled
