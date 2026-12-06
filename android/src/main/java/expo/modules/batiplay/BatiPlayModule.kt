@@ -44,30 +44,20 @@ class BatiPlayModule : Module() {
   private val mutex = Mutex()
   private var client: BillingClient? = null
 
-  // Written by the caller and by the billing listener thread.
-  @Volatile private var purchase: CompletableDeferred<Boolean>? = null
+  private val slot = PurchaseSlot()
 
   // The details the last query returned, by id: a purchase needs the object, not the id.
   private val details = ConcurrentHashMap<String, ProductDetails>()
 
   private val listener =
     PurchasesUpdatedListener { result, _ ->
-      val waiting = takePurchase()
+      val waiting = slot.take()
       when (result.responseCode) {
         BillingClient.BillingResponseCode.OK -> waiting?.complete(true)
         BillingClient.BillingResponseCode.USER_CANCELED -> waiting?.complete(false)
         else -> waiting?.completeExceptionally(fail("purchase", result))
       }
     }
-
-  @Synchronized
-  private fun takePurchase(): CompletableDeferred<Boolean>? = purchase.also { purchase = null }
-
-  @Synchronized
-  private fun startPurchase(waiting: CompletableDeferred<Boolean>) {
-    if (purchase != null) throw CodedException("E_PLAY_PURCHASE_IN_FLIGHT", "a purchase is already open", null)
-    purchase = waiting
-  }
 
   override fun definition() =
     ModuleDefinition {
@@ -90,13 +80,13 @@ class BatiPlayModule : Module() {
         true
       }
 
-      AsyncFunction("requestReview") Coroutine { requestReview(activity()) }
+      AsyncFunction("requestReview") Coroutine (::review)
 
       // The flow dies with its activity and no listener call follows: do not leave the caller waiting.
-      OnActivityDestroys { takePurchase()?.complete(false) }
+      OnActivityDestroys { slot.take()?.complete(false) }
 
       OnDestroy {
-        takePurchase()?.complete(false)
+        slot.take()?.complete(false)
         client?.endConnection()
         client = null
       }
@@ -163,7 +153,7 @@ class BatiPlayModule : Module() {
           baseOffer(product)?.let { setOfferToken(it.offerToken) }
         }.build()
     val waiting = CompletableDeferred<Boolean>()
-    startPurchase(waiting)
+    slot.start(waiting)
     try {
       val flow = BillingFlowParams.newBuilder().setProductDetailsParamsList(listOf(productParams)).build()
       val started = withContext(Dispatchers.Main) { billing.launchBillingFlow(activity, flow) }
@@ -171,9 +161,11 @@ class BatiPlayModule : Module() {
       return withTimeoutOrNull(PURCHASE_TIMEOUT_MS) { waiting.await() } ?: false
     } finally {
       // Failure, cancellation or timeout: the slot must reopen.
-      if (purchase === waiting) takePurchase()
+      slot.release(waiting)
     }
   }
+
+  private suspend fun review() = requestReview(activity())
 
   private fun activity() = appContext.currentActivity ?: throw CodedException("E_PLAY_NO_ACTIVITY", "no activity", null)
 
@@ -303,3 +295,22 @@ private suspend fun connect(billing: BillingClient): BillingResult =
       },
     )
   }
+
+/** The one purchase in flight; the caller and the billing listener thread both touch it. */
+private class PurchaseSlot {
+  private var current: CompletableDeferred<Boolean>? = null
+
+  @Synchronized
+  fun take(): CompletableDeferred<Boolean>? = current.also { current = null }
+
+  @Synchronized
+  fun start(waiting: CompletableDeferred<Boolean>) {
+    if (current != null) throw CodedException("E_PLAY_PURCHASE_IN_FLIGHT", "a purchase is already open", null)
+    current = waiting
+  }
+
+  @Synchronized
+  fun release(waiting: CompletableDeferred<Boolean>) {
+    if (current === waiting) current = null
+  }
+}
