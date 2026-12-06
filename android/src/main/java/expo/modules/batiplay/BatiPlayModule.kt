@@ -28,6 +28,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 /**
@@ -101,7 +102,11 @@ class BatiPlayModule : Module() {
         }
       }
 
-  /** What each type returned; one type failing is not the whole answer, both failing is. */
+  /**
+   * Both types' purchases. One type failing still lets a purchase the other found through (the
+   * lifetime product stays visible while subscriptions fail), but never answers "nothing owned":
+   * the caller would overwrite what it last knew with a no that only half the store gave.
+   */
   private suspend fun queryBoth(): List<Purchase> {
     val results =
       TYPES.map { type ->
@@ -117,8 +122,10 @@ class BatiPlayModule : Module() {
           Result.failure(e)
         }
       }
-    if (results.none { it.isSuccess }) throw results.first().exceptionOrNull() ?: IllegalStateException("no result")
-    return results.flatMap { it.getOrNull().orEmpty() }
+    val purchases = results.flatMap { it.getOrNull().orEmpty() }
+    val failure = results.firstNotNullOfOrNull { it.exceptionOrNull() }
+    if (failure != null && purchases.none { it.purchaseState == Purchase.PurchaseState.PURCHASED }) throw failure
+    return purchases
   }
 
   private suspend fun describe(ids: List<String>): List<Map<String, String?>> =
@@ -200,7 +207,7 @@ class BatiPlayModule : Module() {
       val context =
         appContext.reactContext?.applicationContext ?: throw CodedException("E_PLAY_NO_CONTEXT", "no context", null)
       var last: BillingResult? = null
-      repeat(ATTEMPTS) { attempt ->
+      for (attempt in 1..ATTEMPTS) {
         // A fresh client per attempt: a failed one is ended, never started twice.
         val billing = newClient(context, listener)
         val result = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { connect(billing) }
@@ -211,7 +218,9 @@ class BatiPlayModule : Module() {
         }
         billing.endConnection()
         last = result
-        delay(BACKOFF_MS * (attempt + 1))
+        // No Play Store, or a broken setup: waiting changes nothing. A timeout (null) may pass.
+        if (attempt == ATTEMPTS || (result != null && result.responseCode !in RETRYABLE)) break
+        delay(BACKOFF_MS * attempt)
       }
       throw fail("connect", last)
     }
@@ -219,6 +228,14 @@ class BatiPlayModule : Module() {
   private companion object {
     val TYPES = listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)
     const val ATTEMPTS = 3
+    val RETRYABLE =
+      setOf(
+        BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE,
+        BillingClient.BillingResponseCode.SERVICE_DISCONNECTED,
+        BillingClient.BillingResponseCode.SERVICE_TIMEOUT,
+        BillingClient.BillingResponseCode.NETWORK_ERROR,
+        BillingClient.BillingResponseCode.ERROR,
+      )
     const val BACKOFF_MS = 500L
     const val CONNECT_TIMEOUT_MS = 10_000L
     const val PURCHASE_TIMEOUT_MS = 15 * 60_000L
@@ -283,11 +300,12 @@ private fun newClient(
 
 private suspend fun connect(billing: BillingClient): BillingResult =
   suspendCancellableCoroutine { next ->
+    val answered = AtomicBoolean(false)
     billing.startConnection(
       object : BillingClientStateListener {
         // Auto reconnection may call this again later: only the first answer is ours.
         override fun onBillingSetupFinished(result: BillingResult) {
-          if (next.isActive) next.resume(result)
+          if (answered.compareAndSet(false, true)) next.resume(result)
         }
 
         // Auto reconnection handles a drop later; a connect that never finishes is the timeout's.
