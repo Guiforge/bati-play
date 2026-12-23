@@ -6,11 +6,11 @@ It is an [Expo module](https://docs.expo.dev/modules/overview/) in Kotlin, Andro
 `BatiPlay`. It wraps the Play Billing Library and the Play In-App Review library behind five calls
 (`queryPurchases`, `queryProductDetails`, `launchPurchase`, `acknowledge`, `requestReview`). It
 knows no product id and no price: the app passes the ids, and the store answers with its own
-prices. The app reaches it by name and treats its absence as normal.
+prices. One-time products only, no subscription. The app reaches it by name and treats its absence as normal.
 
 `launchPurchase` answers true for a purchase that went through and for a pending one. Never
-unlock from that answer: read the entitlement from `queryPurchases`, which lists purchased items
-only. Billing errors carry the response code in their code (`E_PLAY_BILLING_ITEM_ALREADY_OWNED`),
+unlock from that answer: read the entitlement from `queryPurchases`, which marks a pending
+purchase with `pending: true`. Billing errors carry the response code in their code (`E_PLAY_BILLING_ITEM_ALREADY_OWNED`),
 and a second `launchPurchase` while one is open throws `E_PLAY_PURCHASE_IN_FLIGHT`.
 
 ## Why a separate repository

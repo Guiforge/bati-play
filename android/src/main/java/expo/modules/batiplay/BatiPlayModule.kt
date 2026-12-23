@@ -18,7 +18,6 @@ import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -38,7 +37,7 @@ import kotlin.coroutines.resume
  *
  * `launchPurchase` answers true when the purchase went through (or is pending), false when the
  * user backed out, and throws on any other failure. A pending purchase answers true too: the
- * entitlement is read from `queryPurchases`, never from this answer. Every call throws when the store cannot be
+ * entitlement is read from `queryPurchases` (which marks it pending), never from this answer. Every call throws when the store cannot be
  * reached, so the caller falls back to what it last knew.
  */
 class BatiPlayModule : Module() {
@@ -64,10 +63,10 @@ class BatiPlayModule : Module() {
     ModuleDefinition {
       Name("BatiPlay")
 
-      /** What the account owns, subscriptions and one-time products, purchased and not pending. */
+      /** The account's one-time products, purchased or still pending (`pending` true: nothing is owned yet). */
       AsyncFunction("queryPurchases") Coroutine (::owned)
 
-      /** The store's own name and formatted price for each id it knows, whatever its type. */
+      /** The store's own name and formatted price for each one-time product it knows. */
       AsyncFunction("queryProductDetails") Coroutine { ids: List<String> -> describe(ids) }
 
       AsyncFunction("launchPurchase") Coroutine { id: String -> buy(id) }
@@ -93,56 +92,29 @@ class BatiPlayModule : Module() {
       }
     }
 
-  private suspend fun owned(): List<Map<String, Any>> =
-    queryBoth()
-      .filter { it.purchaseState == Purchase.PurchaseState.PURCHASED }
+  private suspend fun owned(): List<Map<String, Any>> {
+    val found = connected().queryPurchasesAsync(QueryPurchasesParams.newBuilder().setProductType(INAPP).build())
+    check(found.billingResult, "queryPurchases")
+    return found.purchasesList
+      .filter { it.purchaseState != Purchase.PurchaseState.UNSPECIFIED_STATE }
       .flatMap { p ->
         p.products.map { id ->
-          mapOf("productId" to id, "token" to p.purchaseToken, "acknowledged" to p.isAcknowledged)
+          mapOf(
+            "productId" to id,
+            "token" to p.purchaseToken,
+            "acknowledged" to p.isAcknowledged,
+            "pending" to (p.purchaseState == Purchase.PurchaseState.PENDING),
+          )
         }
       }
-
-  /**
-   * Both types' purchases. One type failing still lets a purchase the other found through (the
-   * lifetime product stays visible while subscriptions fail), but never answers "nothing owned":
-   * the caller would overwrite what it last knew with a no that only half the store gave.
-   */
-  private suspend fun queryBoth(): List<Purchase> {
-    val results =
-      TYPES.map { type ->
-        try {
-          val found = connected().queryPurchasesAsync(QueryPurchasesParams.newBuilder().setProductType(type).build())
-          check(found.billingResult, "queryPurchases")
-          Result.success(found.purchasesList)
-        } catch (e: CancellationException) {
-          throw e
-        } catch (
-          @Suppress("TooGenericExceptionCaught") e: Exception,
-        ) {
-          Result.failure(e)
-        }
-      }
-    val purchases = results.flatMap { it.getOrNull().orEmpty() }
-    val failure = results.firstNotNullOfOrNull { it.exceptionOrNull() }
-    if (failure != null && purchases.none { it.purchaseState == Purchase.PurchaseState.PURCHASED }) throw failure
-    return purchases
   }
 
   private suspend fun describe(ids: List<String>): List<Map<String, String?>> =
     load(ids).map { d ->
-      val offer = baseOffer(d)
       mapOf(
         "productId" to d.productId,
-        "type" to d.productType,
         "name" to d.name,
-        "price" to (
-          d.oneTimePurchaseOfferDetails?.formattedPrice
-            ?: offer
-              ?.pricingPhases
-              ?.pricingPhaseList
-              ?.lastOrNull()
-              ?.formattedPrice
-        ),
+        "price" to d.oneTimePurchaseOfferDetails?.formattedPrice,
       )
     }
 
@@ -156,8 +128,8 @@ class BatiPlayModule : Module() {
         .newBuilder()
         .setProductDetails(product)
         .apply {
-          // A subscription needs the offer it buys: the base plan one.
-          baseOffer(product)?.let { setOfferToken(it.offerToken) }
+          // The offer whose price was shown, so what is charged is what was read.
+          product.oneTimePurchaseOfferDetails?.offerToken?.let { setOfferToken(it) }
         }.build()
     val waiting = CompletableDeferred<Boolean>()
     slot.start(waiting)
@@ -177,25 +149,18 @@ class BatiPlayModule : Module() {
   private fun activity() = appContext.currentActivity ?: throw CodedException("E_PLAY_NO_ACTIVITY", "no activity", null)
 
   private suspend fun load(ids: List<String>): List<ProductDetails> {
-    val billing = connected()
-    val found =
-      TYPES.flatMap { type ->
-        val products =
-          ids.map {
-            QueryProductDetailsParams.Product
-              .newBuilder()
-              .setProductId(
-                it,
-              ).setProductType(type)
-              .build()
-          }
-        val result =
-          billing.queryProductDetails(
-            QueryProductDetailsParams.newBuilder().setProductList(products).build(),
-          )
-        check(result.billingResult, "queryProductDetails")
-        result.productDetailsList.orEmpty()
+    val products =
+      ids.map {
+        QueryProductDetailsParams.Product
+          .newBuilder()
+          .setProductId(it)
+          .setProductType(INAPP)
+          .build()
       }
+    val result =
+      connected().queryProductDetails(QueryProductDetailsParams.newBuilder().setProductList(products).build())
+    check(result.billingResult, "queryProductDetails")
+    val found = result.productDetailsList.orEmpty()
     found.forEach { details[it.productId] = it }
     return found
   }
@@ -226,7 +191,7 @@ class BatiPlayModule : Module() {
     }
 
   private companion object {
-    val TYPES = listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)
+    const val INAPP = BillingClient.ProductType.INAPP
     const val ATTEMPTS = 3
     val RETRYABLE =
       setOf(
@@ -278,10 +243,6 @@ private fun codeName(code: Int?): String =
     else -> "UNKNOWN"
   }
 
-/** The base plan offer is the one with no offer id; a promotional offer carries one. */
-private fun baseOffer(d: ProductDetails) =
-  d.subscriptionOfferDetails?.let { offers -> offers.firstOrNull { it.offerId == null } ?: offers.firstOrNull() }
-
 private fun newClient(
   context: android.content.Context,
   listener: PurchasesUpdatedListener,
@@ -293,7 +254,6 @@ private fun newClient(
       PendingPurchasesParams
         .newBuilder()
         .enableOneTimeProducts()
-        .enablePrepaidPlans()
         .build(),
     ).enableAutoServiceReconnection()
     .build()
